@@ -1,0 +1,10 @@
+{
+  "name": "healthtrack",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Calorie, steps, exercise and streak tracker PWA",
+  "scripts": {
+    "start": "npx --yes http-server -c-1 -p 5173 ."
+  }
+}
