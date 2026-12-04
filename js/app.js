@@ -1,10 +1,14 @@
 import { FOODS, EXERCISES } from './foods.js';
 import {
   ACTIVITY, MEALS, KCAL_PER_KG, dateKey, parseKey, addDays, daysBetween,
-  targets, bmi, bmiCategory, daySummary, verdict, computeStreak, exerciseKcal,
+  targets, bmr, bmi, bmiCategory, daySummary, verdict, computeStreak, exerciseKcal,
   searchFoods, parseFoodText, foodToEntry, fmtMult, generateWeekPlan, planDayKcal,
-  shoppingList, weightTrend,
+  shoppingList, weightTrend, CYCLE_PHASES, cycleStats, cycleInfo, cycleAdjust,
 } from './logic.js';
+import {
+  EQUIPMENT, EQUIP_PRESETS, MUSCLES, GYM_EX, INTENSITY, exById, available, cardioKcal,
+  setCount, estimateMinutes, volumeKg, workoutKcal, fmtSet,
+} from './gym.js';
 import { analyzeFood, prepareImage, friendlyError, PROVIDERS, aiConfig, aiReady } from './ai.js';
 
 // =====================================================================
@@ -12,10 +16,12 @@ import { analyzeFood, prepareImage, friendlyError, PROVIDERS, aiConfig, aiReady 
 // =====================================================================
 const LS_KEY = 'healthtrack.v1';
 const DEFAULT = () => ({
-  v: 1,
+  v: 2,
   profile: null,
   days: {},
   weights: [],
+  periods: [], // menstrual cycle: logged period start dates (YYYY-MM-DD)
+  gymCustom: [], // user-created gym exercises
   plan: null,
   custom: [],
   favorites: [],
@@ -40,10 +46,20 @@ function load() {
   try {
     const raw = localStorage.getItem(LS_KEY);
     if (!raw) return DEFAULT();
-    const d = JSON.parse(raw);
-    const base = DEFAULT();
-    return { ...base, ...d, streak: { ...base.streak, ...d.streak }, settings: migrateSettings({ ...base.settings, ...d.settings }) };
+    return migrate(JSON.parse(raw));
   } catch { return DEFAULT(); }
+}
+// Upgrades never drop data: missing fields get defaults, existing days, weights and streak stay as they are.
+function migrate(d) {
+  const base = DEFAULT();
+  const s = { ...base, ...d, v: base.v, streak: { ...base.streak, ...d.streak }, settings: migrateSettings({ ...base.settings, ...d.settings }) };
+  if (s.profile) {
+    s.profile.stepGoal ??= 8000;
+    s.profile.cycle ??= { on: false, len: 28, period: 5, hc: false };
+    s.profile.train ??= 'gym';
+    s.profile.equip ??= [...EQUIP_PRESETS[s.profile.train]?.equip || EQUIP_PRESETS.gym.equip];
+  }
+  return s;
 }
 // v1 stored a single Claude key as settings.apiKey/model — move it into the per-provider maps.
 function migrateSettings(st) {
@@ -74,11 +90,29 @@ function weightOn(k = ui.date) {
   return w;
 }
 
+// ---------- optional modules: steps, cycle ----------
+const stepsOn = () => (S.profile?.stepGoal || 0) > 0;
+const cycleOn = () => S.profile?.sex === 'female' && !!S.profile?.cycle?.on;
+function cycleFor(k = ui.date) {
+  if (!cycleOn()) return null;
+  return cycleInfo(S.periods, S.profile.cycle, k);
+}
+/** Day-specific target adjustment (currently: menstrual cycle). */
+function adjFor(k = ui.date) {
+  const info = cycleFor(k);
+  if (!info) return null;
+  return cycleAdjust(info, bmr({ ...S.profile, weightKg: weightOn(k) }), S.profile.cycle.hc);
+}
+const tgtFor = (k = ui.date) => targets(S.profile, weightOn(k), adjFor(k));
+const sumFor = (k = ui.date) => daySummary(getDay(k), S.profile, weightOn(k), adjFor(k));
+
 const imperial = () => S.profile?.units === 'imperial';
 const kgToDisp = (kg) => (imperial() ? kg * 2.20462 : kg);
 const dispToKg = (v) => (imperial() ? v / 2.20462 : v);
 const wUnit = () => (imperial() ? 'lb' : 'kg');
 const fmtW = (kg) => `${kgToDisp(kg).toFixed(1)} ${wUnit()}`;
+const fmtWt = (kg) => `${+kgToDisp(kg).toFixed(1)} ${wUnit()}`; // lifting weight, no trailing .0
+const fmtW0 = (kg) => `${fmt(kgToDisp(kg))} ${wUnit()}`; // training volume
 
 // =====================================================================
 // Theme / toast / celebrations
@@ -172,10 +206,11 @@ function afterFoodLogged(dateK) {
 function computeBadges() {
   const st = streakInfo();
   const days = Object.entries(S.days);
-  const t = (k) => targets(S.profile, weightOn(k));
+  const t = (k) => tgtFor(k);
   const any = (fn) => days.some(([k, d]) => fn(d, k));
   const count = (fn) => days.filter(([k, d]) => fn(d, k)).length;
-  const onTrackDays = count((d, k) => d.food?.length && daySummary(d, S.profile, weightOn(k)).onTrack && k < today());
+  const onTrackDays = count((d, k) => d.food?.length && sumFor(k).onTrack && k < today());
+  const workouts = days.flatMap(([, d]) => (d.ex || []).filter((x) => x.kind === 'workout'));
   return [
     { e: '🥇', n: 'First log', on: any((d) => d.food?.length) },
     { e: '🔥', n: '3-day streak', on: st.longest >= 3 },
@@ -187,6 +222,8 @@ function computeBadges() {
     { e: '💪', n: 'Protein hit', on: any((d, k) => d.food?.reduce((a, x) => a + (x.p || 0), 0) >= t(k).protein) },
     { e: '🎯', n: '7 on-track days', on: onTrackDays >= 7 },
     { e: '🏋️', n: '10 workouts', on: days.reduce((a, [, d]) => a + (d.ex?.length || 0), 0) >= 10 },
+    { e: '🦾', n: '10 t lifted', on: workouts.reduce((a, x) => a + (x.vol || 0), 0) >= 10000 },
+    { e: '🗓️', n: 'Cycle synced', on: S.periods.length >= 2 },
     { e: '⚖️', n: '5 weigh-ins', on: S.weights.length >= 5 },
     { e: '📸', n: 'AI snap', on: !!S.flags.photo },
     { e: '📅', n: 'Planner', on: !!S.plan },
@@ -255,9 +292,10 @@ function ringSvg(frac, color, size = 168) {
 function renderToday() {
   const d = getDay();
   const w = weightOn();
-  const s = daySummary(d, S.profile, w);
+  const s = sumFor();
   const isToday = ui.date === today();
   const v = verdict(s, S.profile, isToday);
+  const cyc = cycleFor();
   const over = s.remaining < 0;
   const ringColor = over ? 'var(--red)' : S.profile.goal === 'gain' && s.eaten < s.budget * 0.9 ? 'var(--accent)' : 'var(--brand)';
   const max = Math.max(s.maintenance, s.eaten, s.budget) * 1.15;
@@ -292,8 +330,10 @@ function renderToday() {
       <div class="mark" style="left:${pct(s.maintenance)}%"></div>
     </div>
     <div class="balance-legend"><span>Intake ${fmt(s.eaten)}</span><span>Target ${fmt(s.budget)} · Maint. ${fmt(s.maintenance)}</span></div>
-    <div class="tiny muted" style="margin-top:6px">Maintenance today = base ${fmt(s.t.tdee)} + extra activity ${fmt(s.burnedExtra)}</div>
+    <div class="tiny muted" style="margin-top:6px">Maintenance today = base ${fmt(s.t.tdee)}${s.t.cycleKcal ? ` (incl. +${fmt(s.t.cycleKcal)} ${CYCLE_PHASES[cyc.phase].icon} cycle)` : ''} + extra activity ${fmt(s.burnedExtra)}</div>
   </section>
+
+  ${renderCycleCard(cyc, s)}
 
   <section class="card">
     <div class="card-head"><h3>Macros</h3><span class="tiny muted">target for ${S.profile.goal === 'lose' ? 'fat loss' : S.profile.goal === 'gain' ? 'muscle gain' : 'maintenance'}</span></div>
@@ -303,13 +343,13 @@ function renderToday() {
   </section>
 
   <div class="grid2" style="margin-bottom:14px">
-    <div class="tile">
+    ${stepsOn() ? `<div class="tile">
       <div class="ico">👟</div><button class="plus" data-a="steps-sheet" aria-label="Add steps">+</button>
       <div class="v num">${fmt(s.steps)}</div><div class="l">of ${fmt(S.profile.stepGoal)} steps · ~${fmt(s.stepKcalTotal)} kcal</div>
       <div class="bar"><span style="width:${Math.min(100, (s.steps / S.profile.stepGoal) * 100)}%;background:var(--brand)"></span></div>
-    </div>
+    </div>` : weekWorkoutTile()}
     <div class="tile">
-      <div class="ico">🏋️</div><button class="plus" data-a="ex-sheet" aria-label="Add exercise">+</button>
+      <div class="ico">🏋️</div><button class="plus" data-a="${S.profile.train === 'none' ? 'ex-sheet' : 'wk-new'}" aria-label="Add workout">+</button>
       <div class="v num">${fmt(s.exKcal)}</div><div class="l">kcal · ${d.ex?.length || 0} workout${(d.ex?.length || 0) === 1 ? '' : 's'}</div>
       <div class="bar"><span style="width:${Math.min(100, (s.exKcal / 400) * 100)}%;background:var(--accent)"></span></div>
     </div>
@@ -323,6 +363,7 @@ function renderToday() {
       <div class="ico">⚖️</div><button class="plus" data-a="weight-sheet" aria-label="Log weight">+</button>
       <div class="v num">${fmtW(w)}</div><div class="l">BMI ${bmi(w, S.profile.heightCm).toFixed(1)} · ${bmiCategory(bmi(w, S.profile.heightCm))}</div>
       ${S.profile.goal !== 'maintain' && S.profile.targetWeight ? `<div class="tiny muted" style="margin-top:6px">${goalReached() ? '🎉 Goal reached!' : `${fmtW(Math.abs(w - S.profile.targetWeight))} to goal`}</div>` : ''}
+      ${cyc?.waterRetention ? '<div class="tiny" style="margin-top:4px;color:var(--cycle)">💧 Water-retention days: the scale may read 0.5–2 kg high.</div>' : ''}
     </div>
   </div>
 
@@ -346,6 +387,59 @@ function renderToday() {
 function macroBar(label, val, tgt, color) {
   return `<div class="macro"><div class="top"><span>${label}</span><span class="num"><b>${fmt(val)}</b> / ${fmt(tgt)} g</span></div>
     <div class="bar"><span style="width:${Math.min(100, (val / Math.max(1, tgt)) * 100)}%;background:${color}"></span></div></div>`;
+}
+
+function weekWorkoutTile() {
+  const t = today();
+  const start = addDays(t, -((new Date().getDay() + 6) % 7));
+  let n = 0, kcal = 0, min = 0;
+  for (let i = 0; i < 7; i++) for (const x of S.days[addDays(start, i)]?.ex || []) { n++; kcal += x.kcal || 0; min += x.min || 0; }
+  return `<div class="tile">
+    <div class="ico">📆</div>
+    <div class="v num">${n}</div><div class="l">workout${n === 1 ? '' : 's'} this week · ${fmt(min)} min · ${fmt(kcal)} kcal</div>
+    <div class="bar"><span style="width:${Math.min(100, (n / 4) * 100)}%;background:var(--accent)"></span></div>
+  </div>`;
+}
+
+function renderCycleCard(cyc, s) {
+  if (!cycleOn()) return '';
+  const isToday = ui.date === today();
+  if (!cyc || !cyc.phase) {
+    const msg = !cyc ? 'Log the first day of your last period so targets can follow your cycle.'
+      : `It's been ${cyc.day - 1} days since your last logged period. Log a new start to keep predictions accurate.`;
+    return `<section class="card cycle-card"><div class="card-head"><h3>🌸 Cycle</h3>
+      <button class="btn sm" data-a="period-start">${isToday ? 'Period started today' : 'Period started this day'}</button></div>
+      <div class="small muted">${msg}</div>
+      <button class="btn sm ghost" data-a="period-sheet" style="margin-top:8px">Pick another date</button></section>`;
+  }
+  const ph = CYCLE_PHASES[cyc.phase];
+  const hc = S.profile.cycle.hc;
+  const segs = [
+    ['menstrual', cyc.period], ['follicular', cyc.ovDay - 2 - cyc.period], ['ovulation', 3],
+    ['luteal', cyc.len - 5 - (cyc.ovDay + 1)], ['pms', 5],
+  ].filter(([, n]) => n > 0);
+  const pos = Math.min(100, ((cyc.day - 0.5) / cyc.len) * 100);
+  const next = cyc.overdue ? `Period expected ${-cyc.daysToNext} day${cyc.daysToNext === -1 ? '' : 's'} ago`
+    : cyc.daysToNext === 0 ? 'Period expected today' : `Next period in ~${cyc.daysToNext} day${cyc.daysToNext === 1 ? '' : 's'}`;
+  const adj = [];
+  if (s.t.cycleKcal) adj.push(`+${fmt(s.t.cycleKcal)} kcal`);
+  if (!hc && ph.protein) adj.push('+protein');
+  if (!hc && ph.waterMl) adj.push(`+${ph.waterMl} ml water`);
+  return `<section class="card cycle-card" style="--ph:${ph.color}">
+    <div class="card-head"><h3>${ph.icon} Day ${cyc.day} · ${esc(ph.label)}</h3><span class="tiny muted">${next}</span></div>
+    <div class="cycle-bar">${segs.map(([k, n]) => `<span style="flex:${n};background:${CYCLE_PHASES[k].color}" title="${CYCLE_PHASES[k].label}"></span>`).join('')}
+      <i style="left:${pos}%"></i></div>
+    <div class="small" style="margin-top:10px">${esc(ph.body)}</div>
+    ${hc ? '<div class="tiny muted" style="margin-top:6px">Hormonal contraception: hormone swings are mostly flattened, so targets are not adjusted.</div>'
+      : adj.length ? `<div class="small" style="margin-top:6px"><b>Today's targets:</b> ${adj.join(' · ')} for the higher resting burn.</div>`
+      : '<div class="tiny muted" style="margin-top:6px">No calorie adjustment in this phase.</div>'}
+    <details style="margin-top:8px"><summary class="small bold">Food &amp; training tips</summary>
+      <div class="small" style="margin-top:6px">🍽️ ${esc(ph.food)}</div>
+      <div class="small" style="margin-top:6px">🏋️ ${esc(ph.train)}</div></details>
+    <div class="btn-row" style="margin-top:10px">
+      ${cyc.phase === 'menstrual' && cyc.day <= 2 ? '' : `<button class="btn sm secondary" data-a="period-start">🩸 Period started ${isToday ? 'today' : 'this day'}</button>`}
+      <button class="btn sm ghost" data-a="period-sheet">Edit dates</button></div>
+  </section>`;
 }
 
 function renderStreakCard() {
@@ -374,10 +468,17 @@ function renderTips(s, d, isToday) {
   const hr = new Date().getHours();
   if (!s.logged) tips.push(['📝', 'Log your first meal — even a rough estimate beats nothing.']);
   if (s.logged && s.protein < s.t.protein * 0.5 && (!isToday || hr >= 15)) tips.push(['💪', `Protein is low (${s.protein}/${s.t.protein} g). Add eggs, paneer, dal, curd, chicken or a whey shake.`]);
-  if (S.profile.goal === 'lose' && s.remaining < 0) tips.push(['🚶', `You're ${fmt(-s.remaining)} kcal over. A ${Math.round(-s.remaining / (0.0005 * weightOn() || 1) / 100) * 100} step walk would cover it.`]);
+  const cyc = cycleFor();
+  if (cyc?.phase === 'pms' && isToday) tips.push(['🌧️', 'Pre-period days: cravings and bloating are normal. Plan a portioned treat instead of fighting hunger all day.']);
+  if (cyc?.phase === 'menstrual' && isToday) tips.push(['🩸', 'On your period: add iron-rich foods (dal, spinach, eggs, meat) with vitamin C, and train by feel.']);
+  if (S.profile.goal === 'lose' && s.remaining < 0) {
+    tips.push(stepsOn()
+      ? ['🚶', `You're ${fmt(-s.remaining)} kcal over. A ${Math.round(-s.remaining / (0.0005 * weightOn() || 1) / 100) * 100} step walk would cover it.`]
+      : ['🏋️', `You're ${fmt(-s.remaining)} kcal over. About ${Math.max(10, Math.round(-s.remaining / (5 * weightOn() / 60) / 5) * 5)} min of moderate training would cover it.`]);
+  }
   if (S.profile.goal === 'gain' && isToday && hr >= 17 && s.remaining > 400) tips.push(['🥜', `${fmt(s.remaining)} kcal to go. Calorie-dense options: nuts, peanut butter, banana shake, paneer, ghee on rotis.`]);
   if (isToday && (d.water || 0) * 250 < s.t.waterMl / 2 && hr >= 14) tips.push(['💧', 'Drink up — you\'re under half your water goal.']);
-  if (isToday && s.steps < S.profile.stepGoal / 2 && hr >= 17) tips.push(['👟', `${fmt(S.profile.stepGoal - s.steps)} steps left to hit your goal. A 20-min walk ≈ 2,000 steps.`]);
+  if (stepsOn() && isToday && s.steps < S.profile.stepGoal / 2 && hr >= 17) tips.push(['👟', `${fmt(S.profile.stepGoal - s.steps)} steps left to hit your goal. A 20-min walk ≈ 2,000 steps.`]);
   if (s.t.floored) tips.push(['ℹ️', 'Your target was raised to a safe minimum. Consider a slower rate of loss.']);
   if (!tips.length) tips.push(['✨', 'Great balance today. Consistency beats perfection!']);
   return `<section class="card"><h3>Coach tips</h3>${tips.slice(0, 3).map(([e, t]) => `<div class="row" style="align-items:flex-start;margin-bottom:8px"><span>${e}</span><span class="small">${esc(t)}</span></div>`).join('')}</section>`;
@@ -388,7 +489,7 @@ function renderTips(s, d, isToday) {
 // =====================================================================
 function renderFood() {
   const d = getDay();
-  const s = daySummary(d, S.profile, weightOn());
+  const s = sumFor();
   const y = getDay(addDays(ui.date, -1));
   return `${renderDateNav()}
   <section class="card">
@@ -430,33 +531,105 @@ function itemRow(x) {
 // =====================================================================
 function renderActivity() {
   const d = getDay();
-  const w = weightOn();
-  const s = daySummary(d, S.profile, w);
+  const s = sumFor();
   const last7 = Array.from({ length: 7 }, (_, i) => addDays(today(), i - 6));
   const maxSteps = Math.max(S.profile.stepGoal, ...last7.map((k) => S.days[k]?.steps || 0));
-  return `${renderDateNav()}
-  <section class="card">
+  const cyc = cycleFor();
+  const ph = cyc?.phase ? CYCLE_PHASES[cyc.phase] : null;
+  const exList = d.ex || [];
+  const stepsCard = stepsOn() ? `<section class="card">
     <div class="card-head"><h3>👟 Steps</h3><button class="btn sm" data-a="steps-sheet">Update</button></div>
     <div class="row between"><div><div class="bold num" style="font-size:28px">${fmt(s.steps)}</div><div class="small muted">Goal ${fmt(S.profile.stepGoal)} · ≈ ${(s.steps * (S.profile.heightCm * 0.00415) / 1000).toFixed(2)} km</div></div>
       <div class="ring" style="width:80px;height:80px">${ringSvg(s.steps / S.profile.stepGoal, 'var(--brand)', 80)}<div class="inner small bold">${Math.round((s.steps / S.profile.stepGoal) * 100)}%</div></div></div>
     <div class="btn-row" style="margin-top:12px">${[500, 1000, 2000, 5000].map((n) => `<button class="btn sm secondary" data-a="steps-add" data-n="${n}">+${fmt(n)}</button>`).join('')}</div>
     <div class="notice info" style="margin:12px 0 0">≈ ${fmt(s.stepKcalTotal)} kcal from walking. Your activity level already covers ~${fmt(s.t.baselineSteps)} steps/day, so only the <b>${fmt(Math.max(0, s.steps - s.t.baselineSteps))}</b> extra steps (+${fmt(s.stepKcal)} kcal) are added to today's burn.</div>
     ${barChart(last7.map((k) => ({ l: 'MTWTFSS'[(parseKey(k).getDay() + 6) % 7], v: S.days[k]?.steps || 0 })), maxSteps, S.profile.stepGoal, 'var(--brand)')}
-  </section>
+  </section>` : '';
+  const lastWk = lastWorkout();
+  return `${renderDateNav()}
+  ${stepsCard}
 
   <section class="card">
-    <div class="card-head"><h3>🏋️ Exercise</h3><button class="btn sm" data-a="ex-sheet">+ Add</button></div>
-    ${(d.ex || []).length ? d.ex.map((x) => `<div class="item"><span style="font-size:22px">${x.icon || '💪'}</span>
-      <div><div class="nm">${esc(x.name)}</div><div class="meta">${x.min} min</div></div>
-      <div class="k num">${fmt(x.kcal)} kcal</div><button class="del" data-a="del-ex" data-id="${x.id}">✕</button></div>`).join('')
-      : '<div class="empty">No exercise logged.</div>'}
-    <div class="tiny muted" style="margin-top:8px">You eat back ${S.profile.eatBack ?? 50}% of exercise calories (change in Settings). Estimates use MET values × your weight.</div>
+    <div class="card-head"><h3>🏋️ Workouts</h3><button class="btn sm secondary" data-a="ex-sheet">+ Activity</button></div>
+    <div class="btn-row" style="margin-bottom:10px">
+      <button class="btn" data-a="wk-new">💪 Log ${S.profile.train === 'home' ? 'home' : S.profile.train === 'bodyweight' ? 'bodyweight' : 'gym'} workout</button>
+      ${lastWk ? '<button class="btn secondary" data-a="wk-repeat">↻ Repeat last</button>' : ''}
+    </div>
+    ${ph ? `<div class="notice info" style="margin:0 0 10px">${ph.icon} <b>${esc(ph.label)}:</b> ${esc(ph.train)}</div>` : ''}
+    ${exList.length ? exList.map(exRow).join('') : '<div class="empty">No exercise logged.</div>'}
+    <div class="tiny muted" style="margin-top:8px">You eat back ${S.profile.eatBack ?? 50}% of exercise calories (change in Settings). Workouts are estimated from duration plus the weight, reps and range of motion of every set; activities use MET values × your weight.</div>
   </section>
+
+  ${renderPRs()}
+
+  ${stepsOn() ? '' : `<section class="card"><div class="row between"><div class="small muted">👟 Step tracking is off. Your activity level already covers everyday movement.</div>
+    <button class="btn sm ghost" data-a="steps-on">Turn on</button></div></section>`}
 
   <section class="card">
     <div class="card-head"><h3>💧 Water</h3><span class="num bold">${((d.water || 0) * 0.25).toFixed(2)} / ${(s.t.waterMl / 1000).toFixed(1)} L</span></div>
     <div class="btn-row"><button class="btn secondary" data-a="water-add" data-n="-1">− Glass</button><button class="btn" data-a="water-add" data-n="1">+ Glass (250 ml)</button></div>
   </section>`;
+}
+
+function exRow(x) {
+  if (x.kind !== 'workout') {
+    return `<div class="item"><span style="font-size:22px">${x.icon || '💪'}</span>
+      <div><div class="nm">${esc(x.name)}</div><div class="meta">${x.min} min</div></div>
+      <div class="k num">${fmt(x.kcal)} kcal</div><button class="del" data-a="del-ex" data-id="${x.id}">✕</button></div>`;
+  }
+  const sets = setCount(x.items);
+  const names = x.items.map((it) => it.n).slice(0, 4).join(', ') + (x.items.length > 4 ? '…' : '');
+  return `<div class="item wk-item" data-a="wk-edit" data-id="${x.id}" role="button" tabindex="0"><span style="font-size:22px">${x.icon || '🏋️'}</span>
+    <div style="min-width:0"><div class="nm">${esc(x.name)}</div>
+      <div class="meta">${x.min} min · ${x.items.length} exercise${x.items.length === 1 ? '' : 's'}${sets ? ` · ${sets} sets` : ''}${x.vol ? ` · ${fmtW0(x.vol)} volume` : ''}</div>
+      <div class="meta" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(names)}</div></div>
+    <div class="k num">${fmt(x.kcal)} kcal</div><button class="del" data-a="del-ex" data-id="${x.id}">✕</button></div>`;
+}
+
+/** Every logged workout item for one exercise, newest first: [{date, it}]. */
+function exHistory(id, before = '9999') {
+  const out = [];
+  for (const k of Object.keys(S.days).filter((k) => k <= before).sort().reverse()) {
+    for (const x of S.days[k].ex || []) {
+      if (x.kind !== 'workout') continue;
+      for (const it of x.items) if (it.id === id) out.push({ date: k, it, wid: x.id });
+    }
+  }
+  return out;
+}
+
+function lastWorkout() {
+  for (const k of Object.keys(S.days).sort().reverse()) {
+    const w = (S.days[k].ex || []).filter((x) => x.kind === 'workout').pop();
+    if (w) return w;
+  }
+  return null;
+}
+
+/** Heaviest set per exercise (weighted exercises only). */
+function personalRecords() {
+  const pr = {};
+  for (const [k, d] of Object.entries(S.days)) {
+    for (const x of d.ex || []) {
+      if (x.kind !== 'workout') continue;
+      for (const it of x.items) {
+        for (const s of it.sets || []) {
+          const w = +s.w || 0; if (!w || !(+s.r > 0)) continue;
+          const cur = pr[it.id];
+          if (!cur || w > cur.w || (w === cur.w && +s.r > cur.r)) pr[it.id] = { n: it.n, w, r: +s.r, date: k };
+        }
+      }
+    }
+  }
+  return pr;
+}
+
+function renderPRs() {
+  const list = Object.values(personalRecords()).sort((a, b) => b.date.localeCompare(a.date));
+  if (!list.length) return '';
+  return `<section class="card"><h3>🏆 Personal records</h3>
+    <ul class="list-plain small">${list.slice(0, 8).map((p) => `<li><span>${esc(p.n)}</span><span><b class="num">${fmtWt(p.w)}</b> × ${p.r} <span class="tiny muted">${parseKey(p.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</span></span></li>`).join('')}</ul>
+    ${list.length > 8 ? `<div class="tiny muted">+${list.length - 8} more</div>` : ''}</section>`;
 }
 
 function barChart(points, max, goalLine, color, colorFn) {
@@ -532,7 +705,7 @@ function renderProgress() {
 
   // last 7 days kcal
   const last7 = Array.from({ length: 7 }, (_, i) => addDays(t, i - 6));
-  const sums = last7.map((k) => ({ k, s: daySummary(getDay(k), S.profile, weightOn(k)) }));
+  const sums = last7.map((k) => ({ k, s: sumFor(k) }));
   const logged = sums.filter((x) => x.s.logged && x.k !== t);
   const loggedIncl = sums.filter((x) => x.s.logged);
   const avg = (arr, f) => (arr.length ? arr.reduce((a, x) => a + f(x), 0) / arr.length : 0);
@@ -623,11 +796,29 @@ function startOnboarding(edit = false) {
   const p = S.profile;
   ui.onb = {
     step: edit ? 1 : 0, edit,
-    d: p ? { ...p, weightKg: weightOn(today()) } : {
+    d: p ? {
+      ...p, weightKg: weightOn(today()),
+      cycleOn: !!p.cycle?.on, cycleLen: p.cycle?.len || 28, periodLen: p.cycle?.period || 5, hc: !!p.cycle?.hc,
+      lastPeriod: [...S.periods].sort().pop() || '',
+    } : {
       name: '', sex: 'male', age: '', units: 'metric', heightCm: '', weightKg: '', activity: 'light',
       goal: 'lose', rateKg: 0.5, targetWeight: '', diet: 'veg', stepGoal: 8000, eatBack: 50,
+      cycleOn: false, cycleLen: 28, periodLen: 5, hc: false, lastPeriod: '', train: 'gym',
     },
   };
+}
+
+function cycleFields(d) {
+  const yn = (k, v) => [[true, 'Yes'], [false, 'No']].map(([x, l]) => `<button data-a="onb-set" data-k="${k}" data-v="${x}" class="${!!v === x ? 'on' : ''}">${l}</button>`).join('');
+  return `<label class="field"><span>Adjust targets to my menstrual cycle</span><div class="seg">${yn('cycleOn', d.cycleOn)}</div>
+      <small class="muted">Resting burn rises slightly after ovulation, and water retention changes the scale. HealthTrack adjusts calories, protein and water by phase and explains weight swings. Skip this if you're pregnant, breastfeeding, peri/post-menopausal or don't have regular periods.</small></label>
+    ${d.cycleOn ? `<label class="field"><span>First day of your last period</span><input class="input" type="date" data-in="lastPeriod" max="${today()}" value="${esc(d.lastPeriod)}"><small class="muted">Optional now. You can log it later from the Today screen.</small></label>
+      <div class="grid2">
+        <label class="field"><span>Cycle length (days)</span><input class="input" type="number" inputmode="numeric" min="21" max="45" data-in="cycleLen" value="${esc(d.cycleLen)}"></label>
+        <label class="field"><span>Period length (days)</span><input class="input" type="number" inputmode="numeric" min="2" max="10" data-in="periodLen" value="${esc(d.periodLen)}"></label>
+      </div>
+      <label class="field"><span>Using hormonal contraception (pill, patch, ring, hormonal IUD, implant)?</span><div class="seg">${yn('hc', d.hc)}</div>
+        <small class="muted">If yes, we'll still track your cycle and bleeding but won't change calorie targets, because hormones stay fairly flat.</small></label>` : ''}`;
 }
 
 function renderOnboarding() {
@@ -643,7 +834,8 @@ function renderOnboarding() {
   } else if (step === 'about') {
     body = `<h1>About you</h1><p class="sub">Used to estimate your metabolism (BMR).</p>
       <label class="field"><span>Sex</span><div class="seg">${['male', 'female'].map((x) => `<button data-a="onb-set" data-k="sex" data-v="${x}" class="${d.sex === x ? 'on' : ''}">${x === 'male' ? '♂ Male' : '♀ Female'}</button>`).join('')}</div></label>
-      <label class="field"><span>Age (years)</span><input class="input" type="number" inputmode="numeric" min="13" max="100" data-in="age" value="${esc(d.age)}" placeholder="e.g. 28"></label>`;
+      <label class="field"><span>Age (years)</span><input class="input" type="number" inputmode="numeric" min="13" max="100" data-in="age" value="${esc(d.age)}" placeholder="e.g. 28"></label>
+      ${d.sex === 'female' ? cycleFields(d) : ''}`;
   } else if (step === 'body') {
     const ft = d.heightCm ? Math.floor(d.heightCm / 30.48) : '';
     const inch = d.heightCm ? Math.round((d.heightCm / 2.54) % 12) : '';
@@ -667,7 +859,11 @@ function renderOnboarding() {
   } else if (step === 'prefs') {
     body = `<h1>Preferences</h1><p class="sub">For meal plans and daily goals.</p>
       <label class="field"><span>Diet</span><div class="seg">${[['veg', '🥦 Veg'], ['egg', '🥚 Egg'], ['nonveg', '🍗 Non-veg']].map(([k, l]) => `<button data-a="onb-set" data-k="diet" data-v="${k}" class="${d.diet === k ? 'on' : ''}">${l}</button>`).join('')}</div></label>
-      <label class="field"><span>Daily step goal</span><div class="seg">${[5000, 8000, 10000, 12000].map((n) => `<button data-a="onb-set" data-k="stepGoal" data-v="${n}" class="${+d.stepGoal === n ? 'on' : ''}">${n / 1000}k</button>`).join('')}</div></label>`;
+      <label class="field"><span>Where do you work out?</span><div class="seg" style="flex-wrap:wrap">${Object.entries(EQUIP_PRESETS).map(([k, x]) => `<button data-a="onb-set" data-k="train" data-v="${k}" class="${(d.train || 'gym') === k ? 'on' : ''}">${x.label}</button>`).join('')}</div>
+        <small class="muted">Sets up the exercise library with the equipment you have. You can fine-tune it in Settings.</small></label>
+      <label class="field"><span>Daily step goal</span><div class="seg" style="flex-wrap:wrap">${[5000, 8000, 10000, 12000].map((n) => `<button data-a="onb-set" data-k="stepGoal" data-v="${n}" class="${+d.stepGoal === n ? 'on' : ''}">${n / 1000}k</button>`).join('')}
+        <button data-a="onb-set" data-k="stepGoal" data-v="0" class="${+d.stepGoal === 0 ? 'on' : ''}">Off</button></div>
+        <small class="muted">Steps are optional. Choose <b>Off</b> if you only train at the gym or at home. Your activity level already covers normal daily movement.</small></label>`;
   } else if (step === 'result') {
     const p = normalizeProfile(d);
     const t = targets(p);
@@ -707,14 +903,29 @@ function normalizeProfile(d) {
   return {
     name: (d.name || '').trim(), sex: d.sex, age: +d.age, units: d.units, heightCm: +d.heightCm, weightKg: +d.weightKg,
     activity: d.activity, goal: d.goal, rateKg: d.goal === 'maintain' ? 0 : +d.rateKg || 0.5,
-    targetWeight: d.goal === 'maintain' ? null : (+d.targetWeight || null), diet: d.diet, stepGoal: +d.stepGoal || 8000,
+    targetWeight: d.goal === 'maintain' ? null : (+d.targetWeight || null), diet: d.diet,
+    stepGoal: +d.stepGoal === 0 ? 0 : (+d.stepGoal || 8000),
     eatBack: d.eatBack ?? 50, createdAt: d.createdAt || today(), startWeight: d.startWeight || +d.weightKg,
+    cycle: {
+      on: d.sex === 'female' && !!d.cycleOn,
+      len: Math.min(45, Math.max(21, +d.cycleLen || 28)),
+      period: Math.min(10, Math.max(2, +d.periodLen || 5)),
+      hc: !!d.hc,
+    },
+    train: d.train || 'gym',
+    // Keep a hand-tuned equipment list when editing; otherwise use the preset for the chosen place.
+    equip: d.equip && d.train === S.profile?.train ? d.equip : [...EQUIP_PRESETS[d.train || 'gym'].equip],
   };
 }
 
 function onbValidate() {
   const o = ui.onb, d = o.d, step = ONB_STEPS[o.step];
   if (step === 'about' && !(+d.age >= 13 && +d.age <= 100)) return 'Please enter an age between 13 and 100.';
+  if (step === 'about' && d.sex === 'female' && d.cycleOn) {
+    if (d.lastPeriod && (d.lastPeriod > today() || daysBetween(d.lastPeriod, today()) > 365)) return 'Please enter a period start date within the last year.';
+    if (!(+d.cycleLen >= 21 && +d.cycleLen <= 45)) return 'Cycle length is usually 21–45 days.';
+    if (!(+d.periodLen >= 2 && +d.periodLen <= 10)) return 'Period length is usually 2–10 days.';
+  }
   if (step === 'body') {
     if (!(+d.heightCm >= 120 && +d.heightCm <= 230)) return 'Please enter a valid height.';
     if (!(+d.weightKg >= 30 && +d.weightKg <= 300)) return 'Please enter a valid weight.';
@@ -737,6 +948,7 @@ function onbInput(el) {
     d.heightCm = (ft * 12 + inch) * 2.54;
   } else if (k === 'weight') d.weightKg = imp ? +v / 2.20462 : +v;
   else if (k === 'target') d.targetWeight = v ? (imp ? +v / 2.20462 : +v) : '';
+  else if (k === 'lastPeriod' || k === 'cycleLen' || k === 'periodLen') d[k] = v;
 }
 
 // =====================================================================
@@ -750,7 +962,7 @@ function renderSheet() {
   const s = ui.sheet;
   if (!s) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
   document.body.style.overflow = 'hidden';
-  const renderers = { add: sheetAdd, steps: sheetSteps, ex: sheetEx, weight: sheetWeight, settings: sheetSettings };
+  const renderers = { add: sheetAdd, steps: sheetSteps, ex: sheetEx, weight: sheetWeight, settings: sheetSettings, workout: sheetWorkout, period: sheetPeriod };
   const scroll = root.querySelector('.sheet')?.scrollTop || 0;
   root.innerHTML = `<div class="overlay" data-a="sheet-bg"><div class="sheet" role="dialog" aria-modal="true"><div class="grab"></div>${renderers[s.type]()}</div></div>`;
   root.querySelector('.sheet').scrollTop = scroll;
@@ -941,7 +1153,176 @@ function sheetWeight() {
     <label class="field"><span>Weight on ${ui.date === today() ? 'today' : ui.date} (${wUnit()})</span>
     <input class="input" id="w-in" type="number" inputmode="decimal" step="0.1" value="${kgToDisp(cur).toFixed(1)}"></label>
     <div class="small muted" style="margin-bottom:12px">Weigh in the morning, after the bathroom, before eating — for consistent readings. Daily fluctuations of 0.5–1 kg are normal; watch the trend.</div>
+    ${cycleFor()?.waterRetention ? '<div class="notice info">🌸 You\'re in the days around your period, when water retention often adds 0.5–2 kg. That\'s water, not fat. Compare with the same cycle day next month.</div>' : ''}
     <button class="btn" data-a="weight-save">Save</button>`;
+}
+
+// ---------- menstrual cycle ----------
+function addPeriod(k) {
+  // A start within 10 days of an existing one is the same period: keep the earlier date.
+  const near = S.periods.find((d) => Math.abs(daysBetween(d, k)) < 10);
+  if (near && near <= k) return false;
+  S.periods = [...S.periods.filter((d) => d !== near), k].sort();
+  return true;
+}
+
+function sheetPeriod() {
+  const cs = cycleStats(S.periods, S.profile.cycle);
+  const list = [...S.periods].sort().reverse();
+  return `<h2>🌸 Period dates</h2>
+    <div class="small muted" style="margin-bottom:12px">Log the <b>first day</b> of each period. After 3 periods, HealthTrack learns your own cycle length.</div>
+    <div class="grid2" style="margin-bottom:12px">
+      <div class="stat"><div class="v num">${cs.len} d</div><div class="l">${cs.learned ? `Avg cycle (last ${cs.samples})` : 'Cycle length (set)'}</div></div>
+      <div class="stat"><div class="v num">${cs.period} d</div><div class="l">Period length</div></div>
+    </div>
+    <label class="field"><span>Add a period start</span><div class="row"><input class="input" id="period-in" type="date" max="${today()}" value="${ui.date}"><button class="btn sm" style="width:auto" data-a="period-add">Add</button></div></label>
+    ${list.length ? `<ul class="list-plain small">${list.map((d, i) => {
+      const gap = list[i + 1] ? daysBetween(list[i + 1], d) : null;
+      return `<li><span>🩸 ${parseKey(d).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}</span>
+        <span>${gap ? `<span class="tiny muted">${gap} d cycle</span> ` : ''}<button class="del" data-a="period-del" data-d="${d}" aria-label="Delete">✕</button></span></li>`;
+    }).join('')}</ul>` : '<div class="empty">No periods logged yet.</div>'}`;
+}
+
+// ---------- gym / home workouts ----------
+const allGymEx = () => [...S.gymCustom, ...GYM_EX];
+const muscleLabel = (m) => MUSCLES.find(([k]) => k === m)?.[1] || '';
+const equipLabel = (ex) => ex.e.map((id) => EQUIPMENT.find((q) => q.id === id)?.n || id).join(' / ');
+const wDisp = (kg) => (kg === '' || kg == null ? '' : +kgToDisp(+kg).toFixed(1));
+
+function newItem(ex) {
+  const { e, ...snap } = ex;
+  const prev = exHistory(ex.id)[0]?.it;
+  if (ex.k === 'c') return { ...snap, c: prev?.c ? { ...prev.c } : { min: 20, lvl: 1 } };
+  const sets = prev?.sets?.length ? prev.sets.map((s) => ({ ...s }))
+    : Array.from({ length: 3 }, () => (ex.k === 't' ? { s: 30 } : { w: '', r: ex.k === 'b' ? 12 : 10 }));
+  return { ...snap, sets };
+}
+
+function openWorkout(entry = null, copy = false) {
+  const items = entry ? JSON.parse(JSON.stringify(entry.items)) : [];
+  openSheet({
+    type: 'workout', id: entry && !copy ? entry.id : null, name: entry?.name || '',
+    min: entry?.min || 0, minAuto: !entry, items, pick: !entry, q: '', mf: '', all: false, cx: null,
+    focus: entry ? null : '#wk-q',
+  });
+}
+
+function wkEstimate(s) {
+  const min = s.minAuto ? estimateMinutes(s.items) : +s.min || 0;
+  return { min, ...workoutKcal(s.items, min, weightOn(), S.gymCustom), vol: volumeKg(s.items, S.gymCustom) };
+}
+
+function sheetWorkout() {
+  const s = ui.sheet;
+  if (s.pick) return wkPickPane();
+  const est = wkEstimate(s);
+  const u = wUnit();
+  return `<h2>💪 ${s.id ? 'Edit workout' : 'Workout'}</h2>
+    <input class="input" data-win="name" value="${esc(s.name)}" placeholder="Name (optional), e.g. Push day, Leg day" style="margin-bottom:12px">
+    ${s.items.length ? s.items.map((it, i) => wkItem(it, i, u)).join('') : '<div class="empty">No exercises yet. Add your first one.</div>'}
+    <button class="btn secondary" data-a="wk-pick" style="margin:4px 0 14px">+ Add exercise</button>
+    <label class="field"><span>Total duration (minutes)${s.minAuto ? ' <span class="tiny muted">· auto from sets</span>' : ''}</span>
+      <div class="qty-row"><button data-a="wk-min" data-d="-5">−</button><input class="input" type="number" inputmode="numeric" data-win="min" value="${est.min}"><button data-a="wk-min" data-d="5">+</button></div>
+      <small class="muted">Include rest between sets. Auto ≈ 2.5 min per set + cardio time.</small></label>
+    <div class="big-stat wk-est" style="margin:6px 0 12px">${wkEstHtml(est)}</div>
+    <button class="btn" data-a="wk-save" ${s.items.length ? '' : 'disabled'}>${s.id ? 'Save changes' : 'Save workout'}</button>`;
+}
+
+function wkEstHtml(est) {
+  const parts = [`time ${fmt(est.base)}`, `lifting ${fmt(est.work)}`];
+  if (est.cardio) parts.push(`cardio ${fmt(est.cardio)}`);
+  return `<div class="v num">${fmt(est.kcal)}</div><div class="l">kcal · ${est.min} min${est.vol ? ` · ${fmtW0(est.vol)} volume` : ''}</div>
+    <div class="tiny muted">${parts.join(' + ')}</div>`;
+}
+
+function wkItem(it, i, u) {
+  const ex = exById(it.id, S.gymCustom) || it;
+  const hist = exHistory(it.id).filter((h) => h.wid !== ui.sheet.id)[0];
+  const last = hist ? `Last ${parseKey(hist.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}: ${hist.it.c
+    ? `${hist.it.c.min} min` : (hist.it.sets || []).map((x) => fmtSet(ex, x, fmtWt)).join(', ')}` : 'First time: enjoy!';
+  let body = '';
+  if (ex.k === 'c') {
+    const c = it.c;
+    const extra = ex.mode === 'speed'
+      ? `<label class="field"><span>Speed (km/h)</span><input class="input" type="number" inputmode="decimal" step="0.1" data-win="speed" data-i="${i}" value="${esc(c.speed ?? '')}" placeholder="e.g. 6"></label>
+         <label class="field"><span>Incline (%)</span><input class="input" type="number" inputmode="decimal" step="0.5" data-win="incline" data-i="${i}" value="${esc(c.incline ?? '')}" placeholder="0"></label>`
+      : ex.mode === 'watts' ? `<label class="field"><span>Avg watts (if shown)</span><input class="input" type="number" inputmode="numeric" data-win="watts" data-i="${i}" value="${esc(c.watts ?? '')}" placeholder="optional"></label>` : '';
+    body = `<div class="grid2"><label class="field"><span>Minutes</span><input class="input" type="number" inputmode="numeric" data-win="cmin" data-i="${i}" value="${esc(c.min)}"></label>${extra}</div>
+      <div class="seg" style="margin-bottom:4px">${INTENSITY.map((l, j) => `<button data-a="wk-lvl" data-i="${i}" data-v="${j}" class="${(c.lvl ?? 1) === j ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="tiny muted">${ex.mode === 'speed' ? 'With a speed entered, calories use the ACSM treadmill equation (speed + incline).' : ex.mode === 'watts' ? 'With watts entered, calories use your power output. Otherwise intensity is used.' : 'Calories by intensity (MET).'}</div>`;
+  } else {
+    const timed = ex.k === 't';
+    body = `<div class="set-rows">${it.sets.map((st, j) => `<div class="set-row">
+        <span class="set-n">${j + 1}</span>
+        ${timed ? `<input class="input" type="number" inputmode="numeric" data-win="s" data-i="${i}" data-j="${j}" value="${esc(st.s)}" placeholder="sec"><span class="tiny muted">sec</span>`
+          : `<input class="input" type="number" inputmode="decimal" step="0.5" data-win="w" data-i="${i}" data-j="${j}" value="${wDisp(st.w)}" placeholder="${ex.k === 'b' ? `+${u}` : u}">
+             <span class="tiny muted">${ex.x2 ? `${u} each ×` : `${u} ×`}</span>
+             <input class="input" type="number" inputmode="numeric" data-win="r" data-i="${i}" data-j="${j}" value="${esc(st.r)}" placeholder="reps"><span class="tiny muted">reps</span>`}
+        <button class="del" data-a="wk-set-del" data-i="${i}" data-j="${j}" aria-label="Remove set">✕</button></div>`).join('')}</div>
+      <button class="btn sm ghost" data-a="wk-set-add" data-i="${i}">+ Set</button>
+      ${ex.k === 'b' ? '<span class="tiny muted"> Leave weight empty for bodyweight only.</span>' : ''}`;
+  }
+  return `<div class="wk-ex">
+    <div class="row between" style="align-items:flex-start"><div style="min-width:0"><div class="bold">${esc(it.n)}</div>
+      <div class="tiny muted">${esc(muscleLabel(ex.m))}${ex.e ? ` · ${esc(equipLabel(ex))}` : ''}</div>
+      <div class="tiny" style="color:var(--brand)">${esc(last)}</div></div>
+      <button class="del" data-a="wk-del" data-i="${i}" aria-label="Remove exercise">✕</button></div>
+    ${body}</div>`;
+}
+
+function wkPickPane() {
+  const s = ui.sheet;
+  const equip = S.profile.equip || EQUIP_PRESETS.gym.equip;
+  const q = s.q.trim().toLowerCase();
+  const base = allGymEx().filter((x) => (!s.mf || x.m === s.mf) && (!q || x.n.toLowerCase().includes(q) || muscleLabel(x.m).toLowerCase().includes(q)));
+  const list = s.all ? base : base.filter((x) => available(x, equip));
+  const hidden = base.length - list.length;
+  if (s.cx) {
+    const c = s.cx;
+    return `<button class="btn sm ghost" data-a="wk-cx-cancel">‹ Back</button>
+      <h3 style="margin:12px 0">New exercise</h3>
+      <label class="field"><span>Name</span><input class="input" data-win="cxn" value="${esc(c.n)}" placeholder="e.g. Landmine press" id="wk-cxn"></label>
+      <label class="field"><span>Type</span><div class="seg">${[['w', 'Weight × reps'], ['b', 'Bodyweight'], ['t', 'Timed']].map(([k, l]) => `<button data-a="wk-cx-k" data-v="${k}" class="${c.k === k ? 'on' : ''}">${l}</button>`).join('')}</div></label>
+      <label class="field"><span>Muscle group</span><select class="input" data-win="cxm">${MUSCLES.filter(([k]) => k !== 'cardio').map(([k, l]) => `<option value="${k}" ${c.m === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <button class="btn" data-a="wk-cx-save">Create &amp; add</button>`;
+  }
+  return `${s.items.length ? '<button class="btn sm ghost" data-a="wk-pick-back">‹ Back to workout</button><div style="height:10px"></div>' : ''}
+    <h2 style="margin-top:0">Add exercise</h2>
+    <input class="input" id="wk-q" data-win="q" value="${esc(s.q)}" placeholder="Search e.g. bench, squat, curl…" autocomplete="off">
+    <div class="chips" style="margin:10px 0">${[['', 'All'], ...MUSCLES].map(([k, l]) => `<button class="chip ${s.mf === k ? 'on' : ''}" data-a="wk-mf" data-v="${k}">${l}</button>`).join('')}</div>
+    <label class="check small" style="margin-bottom:8px"><input type="checkbox" data-a="wk-all" ${s.all ? '' : 'checked'}> <span>Only equipment I have (${S.profile.train === 'gym' ? 'gym' : esc(EQUIP_PRESETS[S.profile.train]?.label.replace(/^\S+\s/, '') || 'custom')})</span></label>
+    ${list.map((x) => `<button class="result" data-a="wk-add" data-id="${esc(x.id)}"><div style="min-width:0"><div class="bold">${esc(x.n)}</div>
+      <div class="tiny muted">${esc(muscleLabel(x.m))} · ${esc(equipLabel(x))}${x.custom ? ' · custom' : ''}</div></div>
+      <div class="k tiny muted">${{ w: 'weight', b: 'bodyweight', t: 'timed', c: 'cardio' }[x.k]}</div></button>`).join('') || '<div class="empty">No match.</div>'}
+    ${hidden ? `<div class="tiny muted" style="margin:8px 0">${hidden} more need equipment you haven't selected. Untick the box above to see them, or update your equipment in ⚙️ Settings.</div>` : ''}
+    <button class="result" data-a="wk-cx"><span style="font-size:22px">✏️</span><div class="bold">Create custom exercise</div></button>`;
+}
+
+function updateWkEst() {
+  const s = ui.sheet; if (s?.type !== 'workout' || s.pick) return;
+  const est = wkEstimate(s);
+  const box = document.querySelector('.sheet .wk-est'); if (box) box.innerHTML = wkEstHtml(est);
+  const mi = document.querySelector('[data-win=min]'); if (mi && s.minAuto && document.activeElement !== mi) mi.value = est.min;
+}
+
+function saveWorkout() {
+  const s = ui.sheet;
+  const items = s.items.map((it) => it.c ? it : { ...it, sets: it.sets.filter((x) => (it.k === 't' ? +x.s > 0 : +x.r > 0)) })
+    .filter((it) => (it.c ? +it.c.min > 0 : it.sets.length));
+  if (!items.length) return toast('Add at least one set with reps (or minutes for cardio).');
+  const before = personalRecords();
+  const est = wkEstimate({ ...s, items });
+  const muscles = [...new Set(items.map((it) => muscleLabel((exById(it.id, S.gymCustom) || it).m)))].filter(Boolean);
+  const name = s.name.trim() || (muscles.length ? muscles.slice(0, 2).join(' & ') + ' workout' : 'Workout');
+  const entry = { id: s.id || uid(), kind: 'workout', name, icon: '🏋️', min: est.min, kcal: est.kcal, vol: est.vol, items };
+  const d = getDay(ui.date, true);
+  const idx = d.ex.findIndex((x) => x.id === entry.id);
+  if (idx >= 0) d.ex[idx] = entry; else d.ex.push(entry);
+  save(); closeSheet(); render();
+  const after = personalRecords();
+  const pr = Object.keys(after).find((id) => items.some((it) => it.id === id) && (!before[id] || after[id].w > before[id].w) && before[id]);
+  if (pr) celebrate('🏆', '', 'New personal record!', `${after[pr].n}: ${fmtWt(after[pr].w)} × ${after[pr].r}. Strong work!`);
+  else toast(`🔥 ${fmt(est.kcal)} kcal · ${est.min} min saved`);
 }
 
 function sheetSettings() {
@@ -957,14 +1338,32 @@ function sheetSettings() {
     <label class="field"><span>Eat back exercise calories: <b>${p.eatBack ?? 50}%</b></span>
       <input type="range" min="0" max="100" step="25" value="${p.eatBack ?? 50}" data-set="eatBack">
       <small class="muted">Trackers often overestimate burn. 50% is a safe middle ground; 0% for faster fat loss.</small></label>
-    <label class="field"><span>Daily step goal</span><input class="input" type="number" inputmode="numeric" data-set="stepGoal" value="${p.stepGoal}"></label>
+    <label class="field"><span>Step tracking</span><div class="seg">${[[true, '👟 On'], [false, 'Off']].map(([v, l]) => `<button data-a="steps-toggle" data-v="${v}" class="${stepsOn() === v ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <small class="muted">Turn off if you only do gym or home workouts. Streaks and calorie targets don't depend on steps.</small></label>
+    ${stepsOn() ? `<label class="field"><span>Daily step goal</span><input class="input" type="number" inputmode="numeric" data-set="stepGoal" value="${p.stepGoal}"></label>` : ''}
+
+    <h3 style="margin-top:20px">🏋️ Training setup</h3>
+    <label class="field"><span>Where you train</span><div class="seg" style="flex-wrap:wrap">${Object.entries(EQUIP_PRESETS).map(([k, x]) => `<button data-a="train-set" data-v="${k}" class="${p.train === k ? 'on' : ''}">${x.label}</button>`).join('')}</div></label>
+    <div class="small muted" style="margin-bottom:8px">Equipment available (tap to toggle). The exercise library only shows what you can do.</div>
+    <div class="chips wrap" style="margin-bottom:8px">${EQUIPMENT.filter((q) => !q.always).map((q) => `<button class="chip ${(p.equip || []).includes(q.id) ? 'on' : ''}" data-a="equip-toggle" data-id="${q.id}">${q.i} ${esc(q.n)}</button>`).join('')}</div>
+    ${S.gymCustom.length ? `<details style="margin-bottom:8px"><summary class="small muted">My custom exercises (${S.gymCustom.length})</summary><ul class="list-plain small">${S.gymCustom.map((x) => `<li><span>${esc(x.n)} <span class="tiny muted">${esc(muscleLabel(x.m))}</span></span><button class="del" data-a="cx-del" data-id="${esc(x.id)}">✕</button></li>`).join('')}</ul></details>` : ''}
+
+    ${p.sex === 'female' ? `<h3 style="margin-top:20px">🌸 Menstrual cycle</h3>
+    <label class="field"><span>Adjust targets to my cycle</span><div class="seg">${[[true, 'On'], [false, 'Off']].map(([v, l]) => `<button data-a="cycle-set" data-k="on" data-v="${v}" class="${!!p.cycle?.on === v ? 'on' : ''}">${l}</button>`).join('')}</div></label>
+    ${p.cycle?.on ? `<div class="grid2">
+      <label class="field"><span>Cycle length (days)</span><input class="input" type="number" inputmode="numeric" data-set="cycleLen" value="${p.cycle.len}"></label>
+      <label class="field"><span>Period length (days)</span><input class="input" type="number" inputmode="numeric" data-set="periodLen" value="${p.cycle.period}"></label></div>
+      ${cycleStats(S.periods, p.cycle).learned ? `<div class="tiny muted" style="margin:-6px 0 10px">Using your logged average of <b>${cycleStats(S.periods, p.cycle).len} days</b> instead.</div>` : ''}
+      <label class="field"><span>Hormonal contraception</span><div class="seg">${[[true, 'Yes'], [false, 'No']].map(([v, l]) => `<button data-a="cycle-set" data-k="hc" data-v="${v}" class="${!!p.cycle.hc === v ? 'on' : ''}">${l}</button>`).join('')}</div>
+        <small class="muted">With hormonal contraception, phases are shown but calorie targets aren't adjusted.</small></label>
+      <button class="btn secondary" data-a="period-sheet" style="margin-bottom:8px">🩸 Period dates (${S.periods.length})</button>` : ''}` : ''}
     <label class="field"><span>Diet preference (meal plans)</span><select class="input" data-set="diet">${[['veg', 'Vegetarian'], ['egg', 'Eggetarian'], ['nonveg', 'Non-vegetarian']].map(([k, l]) => `<option value="${k}" ${p.diet === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
     <label class="field"><span>Theme</span><div class="seg">${[['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']].map(([k, l]) => `<button data-a="theme" data-v="${k}" class="${st.theme === k ? 'on' : ''}">${l}</button>`).join('')}</div></label>
 
 ${aiSettings(st)}
 
     <h3 style="margin-top:20px">Your data</h3>
-    <div class="small muted" style="margin-bottom:10px">Everything is stored locally on this device. Export a backup regularly.</div>
+    <div class="small muted" style="margin-bottom:10px">Everything is stored locally in this browser on this device. App updates keep your data and streak. Clearing site data, uninstalling, or switching browser, device or web address starts fresh, so export a backup regularly.${S.flags.lastExport ? ` Last backup: ${parseKey(S.flags.lastExport).toLocaleDateString()}.` : ''}</div>
     <div class="btn-row" style="margin-bottom:8px"><button class="btn secondary" data-a="export">⬇ Export</button>
       <label class="btn secondary" style="text-align:center">⬆ Import<input type="file" accept="application/json" data-a="import" hidden></label></div>
     ${deferredInstall ? '<button class="btn ghost" data-a="install" style="margin-bottom:8px">📲 Install app</button>' : ''}
@@ -1007,7 +1406,11 @@ const A = {
   'sheet-bg': (el, e) => { if (e.target === el) closeSheet(); },
 
   // onboarding
-  'onb-set': (el) => { const d = ui.onb.d; let v = el.dataset.v; if (['rateKg', 'stepGoal'].includes(el.dataset.k)) v = +v; d[el.dataset.k] = v; if (el.dataset.k === 'goal' && v === 'gain' && d.rateKg > 0.5) d.rateKg = 0.25; render(); },
+  'onb-set': (el) => {
+    const d = ui.onb.d; let v = el.dataset.v;
+    if (['rateKg', 'stepGoal'].includes(el.dataset.k)) v = +v;
+    if (['cycleOn', 'hc'].includes(el.dataset.k)) v = v === 'true';
+    d[el.dataset.k] = v; if (el.dataset.k === 'goal' && v === 'gain' && d.rateKg > 0.5) d.rateKg = 0.25; render(); },
   'onb-back': () => { ui.onb.step--; render(); },
   'onb-cancel': () => { ui.onb = null; render(); },
   'onb-next': () => {
@@ -1017,6 +1420,7 @@ const A = {
       const p = normalizeProfile(o.d);
       const prevW = S.profile ? weightOn(today()) : null;
       S.profile = p;
+      if (p.cycle.on && o.d.lastPeriod && !S.periods.includes(o.d.lastPeriod)) addPeriod(o.d.lastPeriod);
       if (prevW == null || Math.abs(prevW - p.weightKg) > 0.05) {
         S.weights = S.weights.filter((w) => w.date !== today());
         S.weights.push({ date: today(), kg: Math.round(p.weightKg * 10) / 10 });
@@ -1109,7 +1513,71 @@ const A = {
     getDay(ui.date, true).ex.push({ id: uid(), name: s.ex.n, icon: s.ex.i, min: +s.min, kcal: Math.round(kcal) });
     save(); closeSheet(); render(); toast(`🔥 ${fmt(kcal)} kcal burned`);
   },
-  'del-ex': (el) => { const d = getDay(); d.ex = d.ex.filter((x) => x.id !== el.dataset.id); save(); render(); },
+  'del-ex': (el) => {
+    const d = getDay(); const x = d.ex.find((i) => i.id === el.dataset.id);
+    if (x?.kind === 'workout' && !confirm(`Delete "${x.name}"?`)) return;
+    d.ex = d.ex.filter((i) => i.id !== el.dataset.id); save(); render();
+  },
+  'steps-on': () => { S.profile.stepGoal = 8000; save(); render(); toast('👟 Step tracking on'); },
+  'steps-toggle': (el) => {
+    const p = S.profile;
+    if (el.dataset.v === 'true') p.stepGoal = p.stepGoal || p.lastStepGoal || 8000;
+    else { if (p.stepGoal) p.lastStepGoal = p.stepGoal; p.stepGoal = 0; }
+    save(); renderSheet(); render();
+  },
+
+  // workouts
+  'wk-new': () => openWorkout(),
+  'wk-repeat': () => { const w = lastWorkout(); if (w) openWorkout(w, true); },
+  'wk-edit': (el) => { const w = getDay().ex.find((x) => x.id === el.dataset.id); if (w) openWorkout(w); },
+  'wk-pick': () => { Object.assign(ui.sheet, { pick: true, q: '', focus: '#wk-q' }); renderSheet(); },
+  'wk-pick-back': () => { ui.sheet.pick = false; renderSheet(); },
+  'wk-mf': (el) => { ui.sheet.mf = el.dataset.v; renderSheet(); },
+  'wk-all': (el) => { ui.sheet.all = !el.checked; renderSheet(); },
+  'wk-add': (el) => {
+    const ex = allGymEx().find((x) => x.id === el.dataset.id); if (!ex) return;
+    ui.sheet.items.push(newItem(ex)); ui.sheet.pick = false; renderSheet();
+    const sh = document.querySelector('.sheet'); if (sh) sh.scrollTop = sh.scrollHeight;
+  },
+  'wk-del': (el) => { ui.sheet.items.splice(+el.dataset.i, 1); renderSheet(); },
+  'wk-set-add': (el) => { const it = ui.sheet.items[+el.dataset.i]; const last = it.sets[it.sets.length - 1]; it.sets.push(last ? { ...last } : it.k === 't' ? { s: 30 } : { w: '', r: 10 }); renderSheet(); },
+  'wk-set-del': (el) => { ui.sheet.items[+el.dataset.i].sets.splice(+el.dataset.j, 1); renderSheet(); },
+  'wk-lvl': (el) => { ui.sheet.items[+el.dataset.i].c.lvl = +el.dataset.v; renderSheet(); },
+  'wk-min': (el) => { const s = ui.sheet; s.min = Math.max(5, wkEstimate(s).min + +el.dataset.d); s.minAuto = false; renderSheet(); },
+  'wk-save': () => saveWorkout(),
+  'wk-cx': () => { ui.sheet.cx = { n: ui.sheet.q || '', k: 'w', m: ui.sheet.mf && ui.sheet.mf !== 'cardio' ? ui.sheet.mf : 'chest' }; ui.sheet.focus = '#wk-cxn'; renderSheet(); },
+  'wk-cx-cancel': () => { ui.sheet.cx = null; renderSheet(); },
+  'wk-cx-k': (el) => { ui.sheet.cx.k = el.dataset.v; renderSheet(); },
+  'wk-cx-save': () => {
+    const c = ui.sheet.cx; const n = c.n.trim(); if (!n) return toast('Enter a name');
+    const ex = { id: 'c-' + uid(), n, m: c.m, e: ['mat'], k: c.k, custom: true, ...(c.k === 't' ? { met: 5 } : c.k === 'b' ? { rom: 0.3, bw: 0.6 } : { rom: 0.4 }) };
+    S.gymCustom = [ex, ...S.gymCustom]; save();
+    ui.sheet.items.push(newItem(ex)); Object.assign(ui.sheet, { cx: null, pick: false }); renderSheet();
+  },
+  'cx-del': (el) => { S.gymCustom = S.gymCustom.filter((x) => x.id !== el.dataset.id); save(); renderSheet(); },
+  'train-set': (el) => { S.profile.train = el.dataset.v; S.profile.equip = [...EQUIP_PRESETS[el.dataset.v].equip]; save(); renderSheet(); render(); },
+  'equip-toggle': (el) => {
+    const id = el.dataset.id, eq = S.profile.equip || [];
+    S.profile.equip = eq.includes(id) ? eq.filter((x) => x !== id) : [...eq, id];
+    save(); renderSheet();
+  },
+
+  // menstrual cycle
+  'cycle-set': (el) => {
+    S.profile.cycle = { on: false, len: 28, period: 5, hc: false, ...S.profile.cycle, [el.dataset.k]: el.dataset.v === 'true' };
+    save(); renderSheet(); render();
+  },
+  'period-sheet': () => openSheet({ type: 'period' }),
+  'period-start': () => {
+    if (!addPeriod(ui.date)) return toast('A period start is already logged a few days before this date.');
+    save(); render(); toast('🩸 Period start logged — targets updated');
+  },
+  'period-add': () => {
+    const v = $('#period-in').value; if (!v || v > today()) return toast('Pick a date up to today');
+    if (!addPeriod(v)) return toast('Already logged within a few days of that date.');
+    save(); renderSheet(); render();
+  },
+  'period-del': (el) => { S.periods = S.periods.filter((d) => d !== el.dataset.d); save(); renderSheet(); render(); },
   'weight-sheet': () => openSheet({ type: 'weight', focus: '#w-in' }),
   'weight-save': () => {
     const v = parseFloat($('#w-in').value); if (!(v > 0)) return toast('Enter a weight');
@@ -1164,6 +1632,7 @@ const A = {
     const blob = new Blob([JSON.stringify({ ...S, settings: { ...S.settings, keys: {} } }, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `healthtrack-backup-${today()}.json`; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    S.flags.lastExport = today(); save();
   },
   reset: () => { if (confirm('Delete ALL your data? This cannot be undone.') && confirm('Are you absolutely sure?')) { localStorage.removeItem(LS_KEY); S = DEFAULT(); ui.onb = null; closeSheet(); render(); } },
   install: async () => { if (!deferredInstall) return; deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; renderSheet(); },
@@ -1206,7 +1675,7 @@ document.addEventListener('click', (e) => {
   if (!el) return;
   const a = el.dataset.a;
   if (el.tagName === 'INPUT' && (el.type === 'file')) return; // handled on change
-  if (el.tagName === 'INPUT' && el.type === 'checkbox' && a !== 'shop-check' && a !== 'rv-toggle') return;
+  if (el.tagName === 'INPUT' && el.type === 'checkbox' && a !== 'shop-check' && a !== 'rv-toggle' && a !== 'wk-all') return;
   if (A[a]) { A[a](el, e); }
 });
 
@@ -1225,6 +1694,22 @@ document.addEventListener('input', (e) => {
   }
   if (el.dataset.qin && s) { s.quick[el.dataset.qin] = el.type === 'checkbox' ? el.checked : el.value; return; }
   if (el.dataset.rv !== undefined && s?.review) { scaleReview(+el.dataset.rv, +el.value || 0); updateReviewTotal(); return; }
+  if (el.dataset.win && s?.type === 'workout') {
+    const k = el.dataset.win, v = el.value;
+    const it = s.items[+el.dataset.i];
+    if (k === 'q') { s.q = v; s.focus = '#wk-q'; renderSheet(); return; }
+    if (k === 'cxn') { s.cx.n = v; return; }
+    if (k === 'cxm') { s.cx.m = v; return; }
+    if (k === 'name') s.name = v;
+    else if (k === 'min') { s.min = +v || 0; s.minAuto = false; }
+    else if (k === 'w') it.sets[+el.dataset.j].w = v === '' ? '' : Math.round(dispToKg(+v) * 100) / 100;
+    else if (k === 'r') it.sets[+el.dataset.j].r = v === '' ? '' : Math.max(0, Math.round(+v));
+    else if (k === 's') it.sets[+el.dataset.j].s = v === '' ? '' : Math.max(0, Math.round(+v));
+    else if (k === 'cmin') it.c.min = +v || 0;
+    else if (['speed', 'incline', 'watts'].includes(k)) it.c[k] = v === '' ? '' : +v;
+    updateWkEst();
+    return;
+  }
   if (el.dataset.ein && s) {
     const k = el.dataset.ein;
     if (k === 'q') { s.q = el.value; s.focus = '#ex-q'; renderSheet(); }
@@ -1243,6 +1728,12 @@ document.addEventListener('input', (e) => {
     else if (k === 'eatBack') { S.profile.eatBack = +el.value; el.previousElementSibling.querySelector('b').textContent = el.value + '%'; }
     else if (k === 'stepGoal') S.profile.stepGoal = Math.max(1000, +el.value || 8000);
     else if (k === 'diet') S.profile.diet = el.value;
+    else if (k === 'cycleLen' || k === 'periodLen') {
+      const n = +el.value;
+      if (k === 'cycleLen' && n >= 21 && n <= 45) S.profile.cycle.len = n;
+      else if (k === 'periodLen' && n >= 2 && n <= 10) S.profile.cycle.period = n;
+      else return;
+    }
     save(); render();
   }
 });
@@ -1259,7 +1750,7 @@ document.addEventListener('change', async (e) => {
       if (!data.profile || !data.days) throw new Error('bad');
       if (!confirm('Replace current data with this backup?')) return;
       const keys = S.settings.keys;
-      S = { ...DEFAULT(), ...data, settings: { ...migrateSettings({ ...DEFAULT().settings, ...data.settings }), keys } };
+      S = migrate(data); S.settings.keys = keys;
       save(); closeSheet(); render(); toast('Backup restored');
     } catch { toast('Invalid backup file'); }
   }
@@ -1313,5 +1804,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 // Boot
 // =====================================================================
 if (S.profile) applyFreezes();
+// Ask the browser to keep our storage even under disk pressure (installed PWAs are usually granted this).
+navigator.storage?.persist?.().catch(() => { });
 render();
 if (S.profile && location.hash === '#add') { history.replaceState(null, '', location.pathname); openAdd(); }
