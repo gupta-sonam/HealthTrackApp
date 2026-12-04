@@ -1,5 +1,5 @@
 // Offline-first service worker. Bump VERSION when you change app files.
-const VERSION = 'ht-v2';
+const VERSION = 'ht-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -9,6 +9,7 @@ const ASSETS = [
   './js/logic.js',
   './js/foods.js',
   './js/ai.js',
+  './js/gym.js',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',

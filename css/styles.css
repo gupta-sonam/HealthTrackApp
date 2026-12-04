@@ -19,6 +19,7 @@
   --protein: #e11d48;
   --carbs: #2563eb;
   --fat: #d97706;
+  --cycle: #db2777;
   --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 4px 16px rgba(16, 24, 40, .06);
   --radius: 18px;
   --nav-h: 68px;
@@ -291,3 +292,24 @@ input[type=range] { width: 100%; accent-color: var(--brand); }
   .ring .big { font-size: 28px; }
   .hero .side .v { font-size: 17px; }
 }
+
+/* ---------- menstrual cycle ---------- */
+.cycle-card { border-left: 4px solid var(--ph, var(--cycle)); }
+.cycle-bar { position: relative; display: flex; height: 10px; border-radius: 999px; overflow: visible; gap: 2px; margin-top: 4px; }
+.cycle-bar span { display: block; height: 100%; opacity: .75; }
+.cycle-bar span:first-child { border-radius: 999px 0 0 999px; }
+.cycle-bar span:last-of-type { border-radius: 0 999px 999px 0; }
+.cycle-bar i { position: absolute; top: -4px; width: 4px; height: 18px; margin-left: -2px; border-radius: 2px; background: var(--text); box-shadow: 0 0 0 2px var(--card); }
+
+/* ---------- workouts ---------- */
+.del { border: 0; background: transparent; color: var(--muted); font-size: 18px; padding: 4px 6px; cursor: pointer; }
+.chips.wrap { flex-wrap: wrap; overflow: visible; }
+.wk-item { cursor: pointer; border-radius: 12px; }
+.wk-item:hover { background: var(--card-2); }
+.wk-ex { background: var(--card-2); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
+.wk-ex .field { margin-bottom: 8px; }
+.set-rows { margin: 10px 0 4px; }
+.set-row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.set-row .input { width: 76px; padding: 8px; text-align: center; background: var(--card); }
+.set-row .set-n { width: 20px; text-align: center; font-weight: 700; color: var(--muted); font-size: 13px; }
+.set-row .del { margin-left: auto; }

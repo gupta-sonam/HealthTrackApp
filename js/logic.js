@@ -43,12 +43,16 @@ export function bmiCategory(v) {
   return 'Obese';
 }
 
-/** Full set of targets for a profile at a given body weight. */
-export function targets(profile, weightKg = profile.weightKg) {
+/**
+ * Full set of targets for a profile at a given body weight.
+ * adj (optional) = day-specific adjustments, e.g. from the menstrual cycle: { kcal, protein (g/kg), waterMl }.
+ */
+export function targets(profile, weightKg = profile.weightKg, adj = null) {
   const p = { ...profile, weightKg };
   const b = bmr(p);
   const act = ACTIVITY[p.activity] || ACTIVITY.light;
-  const tdee = b * act.f;
+  const cycleKcal = adj?.kcal || 0;
+  const tdee = b * act.f + cycleKcal;
   const dailyAdj = ((p.rateKg || 0) * KCAL_PER_KG) / 7;
   let goalKcal = tdee;
   if (p.goal === 'lose') goalKcal = tdee - dailyAdj;
@@ -57,7 +61,7 @@ export function targets(profile, weightKg = profile.weightKg) {
   const floored = p.goal === 'lose' && goalKcal < floor;
   goalKcal = Math.max(goalKcal, p.goal === 'lose' ? floor : 0);
 
-  const proteinPerKg = p.goal === 'maintain' ? 1.6 : 1.8;
+  const proteinPerKg = (p.goal === 'maintain' ? 1.6 : 1.8) + (adj?.protein || 0);
   // For higher body-fat, base protein on the weight at BMI 25 (closer to lean mass).
   const refKg = Math.min(weightKg, 25 * (p.heightCm / 100) ** 2);
   const protein = Math.round(refKg * proteinPerKg);
@@ -70,8 +74,9 @@ export function targets(profile, weightKg = profile.weightKg) {
     floored,
     protein, carbs, fat,
     fiber: Math.round((goalKcal / 1000) * 14),
-    waterMl: Math.round(weightKg * 35 / 250) * 250,
+    waterMl: Math.round((weightKg * 35 + (adj?.waterMl || 0)) / 250) * 250,
     baselineSteps: act.steps,
+    cycleKcal: Math.round(cycleKcal),
   };
 }
 
@@ -79,8 +84,8 @@ export const kcalPerStep = (kg) => 0.0005 * kg;
 export const exerciseKcal = (met, kg, minutes) => Math.round(met * kg * (minutes / 60));
 
 /** Everything the dashboard needs to know about one day. */
-export function daySummary(day, profile, weightKg) {
-  const t = targets(profile, weightKg);
+export function daySummary(day, profile, weightKg, adj = null) {
+  const t = targets(profile, weightKg, adj);
   const food = day?.food || [];
   const ex = day?.ex || [];
   const sum = (k) => food.reduce((a, x) => a + (Number(x[k]) || 0), 0);
@@ -132,6 +137,99 @@ export function verdict(s, profile, isToday) {
   else if (profile.goal === 'maintain') advice = `Slightly ${s.status === 'deficit' ? 'under' : 'over'} for maintenance.`;
   const tone = s.onTrack ? 'good' : (s.status === 'maintenance' ? 'warn' : 'bad');
   return { tone, title: base.title, text: base.text, advice };
+}
+
+// ---------- menstrual cycle ----------
+// Evidence used (estimates, not medical advice):
+// • Resting metabolism is modestly higher in the luteal phase (meta-analysis, Benton et al. 2020, PLoS One:
+//   small effect, ES 0.33, weaker in newer studies; single studies ≈ 100 kcal/day). We use a conservative
+//   +5% of BMR (≈ 60–90 kcal/day).
+// • Energy intake and cravings rise in the luteal phase (meta-analysis, 2024): the extra budget absorbs part of that.
+// • Protein breakdown is higher in the luteal phase → +0.1 g/kg protein.
+// • Core temperature is ~0.3–0.5 °C higher after ovulation → +250 ml water.
+// • Water retention of ~0.5–2 kg is common in the last days before and the first days of a period.
+// • Hormonal contraception flattens these swings, so no adjustments are applied then.
+export const CYCLE_PHASES = {
+  menstrual: {
+    label: 'Period', icon: '🩸', color: '#e11d48', kcalPct: 0, protein: 0, waterMl: 0,
+    body: 'Hormones are at their lowest. Energy can dip and cramps are common.',
+    food: 'Focus on iron (spinach, dal, rajma, eggs, red meat) with vitamin C to absorb it. Ginger and warm drinks may ease cramps.',
+    train: 'Train by feel: light-to-moderate work, walks, yoga or mobility. Heavy lifting is fine if you feel good.',
+  },
+  follicular: {
+    label: 'Follicular', icon: '🌱', color: '#16a34a', kcalPct: 0, protein: 0, waterMl: 0,
+    body: 'Estrogen rises. Energy, mood and recovery usually improve.',
+    food: 'Appetite is often lower, so this is a good time to stick closely to your plan.',
+    train: 'Often your strongest weeks: a good time for heavier sets, PR attempts and harder intervals.',
+  },
+  ovulation: {
+    label: 'Ovulation', icon: '✨', color: '#f59e0b', kcalPct: 0, protein: 0, waterMl: 0,
+    body: 'Estrogen peaks. Strength and energy are typically high.',
+    food: 'Appetite may dip briefly. Keep protein and fibre up.',
+    train: 'Good for intensity. Warm up well: joints can be a little looser around ovulation.',
+  },
+  luteal: {
+    label: 'Luteal', icon: '🌙', color: '#7c3aed', kcalPct: 0.05, protein: 0.1, waterMl: 250,
+    body: 'Progesterone rises. Resting burn and body temperature go up slightly, and you may feel hungrier.',
+    food: 'Your budget includes a small extra for the higher burn. Choose filling, high-protein, high-fibre foods.',
+    train: 'Heat tolerance is lower, so hydrate well. Moderate, steady sessions often feel best.',
+  },
+  pms: {
+    label: 'Late luteal (PMS)', icon: '🌧️', color: '#6366f1', kcalPct: 0.05, protein: 0.1, waterMl: 250,
+    body: 'Hormones drop before your period. Bloating, cravings and water retention are common.',
+    food: 'Cravings are normal: plan a portioned treat, go easy on salt, and favour magnesium-rich foods (nuts, seeds, dark chocolate, bananas).',
+    train: 'Lower the intensity if you feel flat. Any movement helps mood and bloating.',
+  },
+};
+
+/** Typical cycle and period length, learned from logged period starts once there are enough. */
+export function cycleStats(starts = [], cfg = {}) {
+  const sorted = [...new Set(starts)].sort();
+  const gaps = [];
+  for (let i = 1; i < sorted.length; i++) {
+    const g = daysBetween(sorted[i - 1], sorted[i]);
+    if (g >= 21 && g <= 45) gaps.push(g);
+  }
+  const recent = gaps.slice(-6);
+  const learned = recent.length >= 2 ? Math.round(recent.reduce((a, x) => a + x, 0) / recent.length) : null;
+  return {
+    len: learned || Math.min(45, Math.max(21, +cfg.len || 28)),
+    learned: !!learned,
+    samples: recent.length,
+    period: Math.min(10, Math.max(2, +cfg.period || 5)),
+  };
+}
+
+/** Where a date falls in the cycle. Returns null if no period start is logged on or before that date. */
+export function cycleInfo(starts = [], cfg = {}, k = dateKey()) {
+  const sorted = [...new Set(starts)].sort();
+  const last = sorted.filter((d) => d <= k).pop();
+  if (!last) return null;
+  const { len, period, learned } = cycleStats(sorted.filter((d) => d <= k), cfg);
+  const day = daysBetween(last, k) + 1;
+  const ov = Math.max(period + 2, len - 14); // ovulation ≈ 14 days before the next period
+  let phase;
+  if (day <= period) phase = 'menstrual';
+  else if (day < ov - 1) phase = 'follicular';
+  else if (day <= ov + 1) phase = 'ovulation';
+  else if (day <= len - 5) phase = 'luteal';
+  else phase = 'pms';
+  const stale = day > len + 10; // long past the expected period: stop guessing
+  const nextStart = addDays(last, len);
+  return {
+    day, len, period, learned, ovDay: ov, phase: stale ? null : phase, overdue: day > len, stale,
+    lastStart: last, nextStart, daysToNext: daysBetween(k, nextStart),
+    // The scale often reads high from ~5 days before to ~3 days into a period.
+    waterRetention: !stale && (day <= 3 || day > len - 5),
+  };
+}
+
+/** Day-specific target adjustments for a cycle phase (null = none). */
+export function cycleAdjust(info, bmrKcal, hormonal = false) {
+  if (!info?.phase || hormonal) return null;
+  const ph = CYCLE_PHASES[info.phase];
+  if (!ph.kcalPct && !ph.protein && !ph.waterMl) return null;
+  return { kcal: Math.round(bmrKcal * ph.kcalPct), protein: ph.protein, waterMl: ph.waterMl, phase: info.phase };
 }
 
 // ---------- streaks ----------
